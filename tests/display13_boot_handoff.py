@@ -42,7 +42,6 @@ void *current_thread() { static int thread; return &thread; }
 void IODelay(unsigned us) { assert(us==8); }
 '''+base
 base=base.replace('return regs.at(reg);','return regs[reg];')
-ctx=base[base.index('struct Context {'):base.index('}display13FBPower;')]
 base=base.replace('struct OSObject {','std::map<const void *,unsigned> objectSizes;\nstruct OSObject {').replace(
  'unsigned getClassSize() const{return size;}', 'unsigned getClassSize() const{auto it=objectSizes.find(this);return it==objectSizes.end()?size:it->second;}')
 base=base.replace('struct Context {','''struct Context {
@@ -51,8 +50,8 @@ base=base.replace('struct Context {','''struct Context {
  bool bootPanelDSCCheckPending=false,bootPanelCMTGSecondary=false;
  Display13Transcoder::Bindings transcoders;
  XELP::DSI::Readout bootDSI;
-'''+('' if ' pipe[3];' in ctx else ''' struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
-'''))
+ struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
+''')
 base=base.replace('struct XE {','''struct XE {
  bool display13FBIRQReady=true,display13FBBootHandoffHookReady=true;
  uintptr_t orgAlderLakeNSetupWorkLoop=0,orgBootModeCompare=0,orgBootResourceInit=0,bootModeCaller=0;
@@ -100,16 +99,11 @@ base=base.replace('struct XE {','''struct XE {
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
 ''')
 base=base.replace('// BINDING',fn('static TGLFBBinding::Readout adlnInspectPathBinding('))
-methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'uint8_t *XE::display13PanelBootPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::prepareDisplay13RGBMode(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
+methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::prepareDisplay13RGBMode(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
 # Invoke the registered mutating caller on the Display12 side of the same producer.
 methods += '\n#define __builtin_return_address(n) uintptr_t(1)\n' + fn('bool XE::wrapTGLRetainedMode(')
 methods += '\n#undef __builtin_return_address\n' + fn('bool XE::prepareDisplay12RGBMode(')
 boundaries='''
-// xps-mobile-xelp boundaries: boot-arg probes off, logging dropped.
-static bool checkKernelArgument(const char*){return false;}
-#ifndef SYSLOG
-#define SYSLOG(...) ((void)0)
-#endif
 struct Display13FBBootIO:Display13FBPowerIO {
  bool readable(uint32_t r){return r<0x1000000;}
 };

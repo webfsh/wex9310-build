@@ -23,7 +23,7 @@ struct IORegistryEntry:OSObject {static IORegistryEntry*getRegistryRoot(){static
 constexpr unsigned kIOReturnNotReady=1,kIOReturnSuccess=0;
 bool locked=false;unsigned IOSimpleLockLockDisableInterrupt(void*){assert(!locked);locked=true;return 0;}
 void IOSimpleLockUnlockEnableInterrupt(void*,unsigned){assert(locked);locked=false;}
-struct {IO *base;State state;void *lock=nullptr;bool quiescing=false,powerLost=false,rearmPending=false,faultPublished=false;
+struct {IO *base;State state;void *lock=nullptr;bool quiescing=false,powerLost=false,rearmPending=false;
  uint32_t admittedPipes=7,blockedPipes=0;Status status=Status::Unavailable;}display13FBIRQ;
 struct Display13FBIRQIO {
  IO *io;bool readable(unsigned r){return io->readable(r);}uint32_t read(unsigned r){assert(locked);return io->read(r);}
@@ -35,15 +35,11 @@ bool display13FBAssociations(IOService*c,unsigned,IOService*f,size_t,uintptr_t){
 uintptr_t display13FBExpectedOwner(IOService*){return 1;}
 uint32_t adlnSharedGT(IOService*){return NativeGT;}
 void adlnIRQCache(IOService*,Display13FBIRQIO&){}void adlnIRQRecord(uint64_t*,unsigned){}
-// Merged WEX helpers (xps-mobile-xelp): eDP-aware hotplug masks and the 50 ms re-arm retry.
-static uint32_t display13HotplugPorts(const Display13OutputWiring &w){return w.hotplug();}
-static uint32_t display13ExcludedHotplug(const void *p,uint32_t b,const Display13OutputWiring &w){return Display13FBTopology::excludedHotplug(p,b,w);}
 struct XE {
  bool display13FBIRQReady=true;IOService *adlnTopologyController=nullptr;
  uint8_t adlnPlatform[0x1c0]{};Display13OutputWiring adlnOutputWiring;
  static IOReturn wrapDisplay13FBEnableIRQ(IOService*);static IOReturn wrapDisplay13FBDisableIRQ(IOService*);
  static void wrapDisplay13FBConfigureVBL(IOService*,IOService*,OSObject*,bool,bool);
- static void display13FBRearmSchedule(){}
 }*callbackXE;
 METHODS
 int main(){

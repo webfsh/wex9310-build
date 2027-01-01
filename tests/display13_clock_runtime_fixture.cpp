@@ -60,7 +60,7 @@ TGLFBBinding::Readout adlnInspectPathBinding(IOService*,OSObject*,void*,const Di
 Display13WM::Latch adlnVerifyWMLatch(IOService*,uint64_t,uint64_t){assert(false);return {};}
 struct XE {
  bool display13FBClockSetHookReady=true;uintptr_t adlnWorkLoopInGate=0,adlnWorkLoopTryClose=0,adlnWorkLoopOpen=0;
- void*adlnPlatform=nullptr;Display13OutputWiring adlnOutputWiring;uint64_t display13DPImage=0;
+ void*adlnPlatform=nullptr;Display13OutputWiring adlnOutputWiring;
  static void adlnSetDualClock(IOService*,uint64_t);
 }state,*callbackXE=&state;
 bool inGate(const IOWorkLoop*p){return p->held;}
