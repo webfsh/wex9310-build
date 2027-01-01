@@ -2,9 +2,6 @@
 
 [English](README.md)
 
-> **このフォーク（`xps-unified`）** は、Dell **XPS 13 Plus 9320**（Raptor Lake-P）と **XPS 17 9720**（Alder Lake-H）で共通のWhateverXeビルドです。詳細は[XPS-UNIFIED.md](XPS-UNIFIED.md)を参照してください。OpenCoreのEFI：
-> [XPS-9320-RaptorLake-OpenCore](https://github.com/jkbuha/XPS-9320-RaptorLake-OpenCore) · [XPS-9720-AlderLake-OpenCore](https://github.com/jkbuha/XPS-9720-AlderLake-OpenCore)。上流への提供：[b00t0x/WhateverXe#125](https://github.com/b00t0x/WhateverXe/issues/125)。
-
 WhateverXeは、WhateverGreenを基に開発した、一部のIntel Xe-LP内蔵GPU向けにAppleのグラフィックスドライバーを適応させるLiluプラグインです。
 [WhateverXe](https://github.com/b00t0x/WhateverXe/releases)と[WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases)は両方とも最新版を使用してください。変更点は[CHANGELOG](CHANGELOG.md)を参照してください。
 
@@ -26,7 +23,7 @@ SequoiaとTahoeは同じOS系列内の互換性のある更新に対応します
 - Tiger Lake-U：48 EU・80 EU構成。
 - Alder Lake-N：16 EU・24 EU構成。
 - Twin Lake：32 EU構成。
-- Alder Lake-H：シングルチャネルを含む48・96 EU構成。
+- Alder Lake-H：シングルチャネルを含む96 EU構成。
 - Alder Lake-S：UHD Graphics 770。
 - Raptor Lake-U：48 EU構成。
 
@@ -38,7 +35,7 @@ OS別の範囲と表示構成は[動作確認済みの機能と既知の問題](
 - 対応IDの他のAlder Lake-N / Twin Lake構成。
 - 対応IDの他のAlder Lake-H/P/U・Raptor Lake-H/P/U構成。
 - 対応IDの他のAlder Lake-S/HX・Raptor Lake-S/HX構成。
-- Alder Lake-N / Twin LakeとAlder Lake-H/P/U / Raptor Lake-H/P/Uの内蔵eDPは実装済みです。実機ではファームウェアのパネルリンクを維持する設定（`-wex-edp-keep`、[その他の設定](#その他の設定)を参照）でのみ確認しています。輝度制御はPCH PWMと標準VESA AUXに対応し、OLED固有・Intel HDR方式の輝度制御は未認定です。
+- Alder Lake-N / Twin LakeとAlder Lake-H/P/U / Raptor Lake-H/P/Uの内蔵eDPは実装済み・実機未検証です。輝度制御はPCH PWMと標準VESA AUXに対応し、OLED固有・Intel HDR方式の輝度制御は未認定です。
 
 ### 対応に追加改修が必要
 
@@ -61,8 +58,6 @@ Graphicsは`/Library`への配置とAuxKC生成を行い、Systemファイルや
 
 ## 設定
 
-EDIDによるパネル選択を要求するfirmwareでは、iGPUの任意のDataプロパティ`xelp-panel-edid`に、有効な128バイトのデジタルEDID基本ブロックを指定できます（基本ブロックのみ。拡張ブロック数のバイトは無視します）。対応するmodern VBTパネルプロファイルが一意な場合だけ選択します。明示されたプロファイル、表示タイミング、表示状態の検証は変更しません。 内蔵eDP-Aディスプレイが1台の場合、有効なfirmware共通タイミングジェネレーターを維持できます。bootstrap中はソース状態が変わらないことを検証します。ソフトウェアのモード選択前でも、nativeポートは保護されたbootリースを引き継ぐことができます。
-
 ### 必須ブート引数
 
 OpenCoreの`boot-args`に追加します。
@@ -83,15 +78,6 @@ BIOS/UEFIで設定できる場合は、**DVMT Pre-Allocatedを96MB**にします
 
 96MBの場合はこれらの設定は不要です。firmwareが確保するメモリを増やす設定ではありません。
 
-### 任意のブート引数
-
-- `-wex-tgl-hwenc`: Tiger Lakeのハードウェア動画エンコード（VideoToolboxのH.264）を許可します。既定では無効です。[既知の問題](#既知の問題と制限)を参照してください。
-- `-wex-tgl-no-gtfreq`: ネイティブドライバがGT周波数として0を要求した場合（GuCなし）に要求を引き上げません。既定ではそのような要求を1500 MHzにし、ハードウェアが最大値に制限します。
-- `-wex-tgl-no-hangwake`: ネイティブのハングレポートがエンジン種別1で取得せずに解放するGT forcewakeを補正しません。補正しないと、GPUハングから復旧するたびにGPUが起きたままになり、再起動までRC6に入りません（動作が重く消費電力が高い状態）。
-- `-wex-tgl-posh`: Tiger LakeのMetalグラフィックスで、position-only shading（POSH）と対になるコンテキストを維持します。レンダーエンジンが停止するため、既定では無効にしています。
-- `-wex-tgl-no-poshfix`: ネイティブのリセットがゴールデンイメージを再読み込みした後、Tiger LakeのレンダーコンテキストのPOSHフィールド（CTX_CTRLのビット4、POSH_LRCA）を修復しません。
-- `-wex-tgl-no-orphanstamp`: GPUリセットで取り残されたTiger Lakeのスタンプを完了させません。既定では、ネイティブのタイムアウト処理がそのスタンプに対応する読み込み済み・待機中のコンテキストを見つけられない場合、またはエンジンが別の処理を実行していて、直前のリセット開始時から未完了のスタンプがまったく進んでいない場合に、そのスタンプを完了させます。これにより、待機側が数秒ごとにタイムアウトすることがなくなります。
-
 ### その他の設定
 
 - 内蔵eDPパネルが接続されていないTiger Lake機では、`-wex-no-edp` を追加すると起動時の不在パネルへの応答待ちを省略できます。内蔵パネルが物理的にない、または切断されている場合だけ使います。外部DP/HDMI出力は引き続き利用できます。
@@ -99,16 +85,10 @@ BIOS/UEFIで設定できる場合は、**DVMT Pre-Allocatedを96MB**にします
 - 内蔵画面の輝度調整には`SSDT-PNLF`を追加します。
 - GPUは自動選択するため、通常は`device-id`上書きは不要です。
 - Alder Lake-N / Twin LakeとAlder Lake-H/P/U / Raptor Lake-H/P/Uではタイル形式を自動選択します。`-yTileDisable`は使わないでください。`AAPL,GfxYTile`は不要です。
-- Alder Lake-H/P/U / Raptor Lake-H/P/Uの内蔵画面がmacOSへの切り替わりで消える場合は、`-wex-edp-keep`を追加し、OpenCoreの`UEFI > Output > Resolution`を`Max`にします。WEXはファームウェアが確立したパネルリンクを再トレーニングせずに維持します。スケーリングした解像度でもリンクを維持し、パイプのスケーラーだけを変更します。ディスプレイのスリープには`-wex-edp-blank`も追加します。パネルとリンクは動作したままで、走査出力だけを止めて黒を表示します（有機ELは発光しません）。追加しない場合はディスプレイのスリープを無効にしてください。追加した場合は、システムのスリープでも同じ方法で画面を黒にします。
-
-### 任意: ハイバネーションからの復帰
-
-実験的な任意機能です。ハイバネーション (`hibernatemode 25`) からの復帰時にfirmwareが内蔵eDPパネルを点灯させ、その後パネルが真っ暗のままになる場合は `-wex-resume-park` を追加します。WEXはディスプレイの復帰前にそのfirmwareの出力だけを停止し、それ以外のディスプレイ構成は変更しません。firmwareによっては、ハイバネーションイメージを復元するためにOpenCoreの `UEFI > ReservedMemory` の設定も必要です。内蔵パネルはfirmwareが設定したモードのままになります。
-
 
 ## 動作確認済みの機能と既知の問題
 
-共通の回帰項目はMetal・OpenGL・OpenCL・H.264ハードウェアデコード・HEVCデコードです。Tiger Lakeのハードウェアエンコードには`-wex-tgl-hwenc`が必要です。以下にOS別の範囲と、各構成に固有の表示機能をまとめます。
+共通の回帰項目はMetal・OpenGL・OpenCL・H.264ハードウェアエンコード／デコード・HEVCデコードです。以下にOS別の範囲と、各構成に固有の表示機能をまとめます。
 
 | 構成 | 確認した範囲 |
 | --- | --- |
@@ -118,7 +98,6 @@ BIOS/UEFIで設定できる場合は、**DVMT Pre-Allocatedを96MB**にします
 | Alder Lake-N / Twin Lakeラップトップ | Big Sur・Tahoe：MicroPC 2・MiniBook X N100のMIPI DSI・輝度・回転・消灯復帰・HDMI/USB-C共存。MicroPC 2はHiDPI・最大3画面、MiniBook X N100は任意設定の60 Hzも確認 |
 | Raptor Lake-Uラップトップ | Big Sur・Tahoe：MiniBook X U300の内蔵MIPI DSI・輝度・回転・HiDPI・USB-C外部2画面。内蔵は50 Hz、Big Surでは任意設定の60 Hzも確認 |
 | Alder Lake-H | Big Sur〜Tahoe：96 EU、HDMIとDP→HDMI変換器による3画面。シングルチャネル構成の`4626`でもBig Surの加速を確認 |
-| Alder Lake-Hラップトップ | Tahoe：48 EU、`-wex-edp-keep`による1920x1200有機ELの内蔵eDP（スケーリングした解像度を含む）。`-wex-edp-blank`で黒画面によるディスプレイのスリープに対応。有機ELの輝度調整は未対応 |
 | Alder Lake-S | Big Sur〜Tahoe：UHD 770、HDMI/DP/USB-C、最大3画面、Safari動画。WidevineはBig Sur/Tahoeで確認 |
 
 MIPI DSI対応は**試験的**で、検証したGPD MicroPC 2・CHUWI MiniBook X N100/U300の内蔵パネルに限ります。他の機器での動作を期待しないでください。
@@ -129,13 +108,11 @@ MIPI DSI対応は**試験的**で、検証したGPD MicroPC 2・CHUWI MiniBook X
 
 - DisplayPortの再接続で黒画面・停止が起きる場合があります。Tiger LakeのUSB-C再接続にも未解決の問題があり、Alder Lake-SのDP表示開始・再接続は時間がかかる場合があります。
 - 一部の画像変換でアプリがクラッシュすることがあります。
-- Tiger Lakeのハードウェア動画エンコードは既定で無効です。一部の構成では復旧できないGPU停止が起き、デスクトップが固まるためです。macOSはSMBIOSのモデルがハードウェアエンコーダーを持つ場合それを選び続けるため、ソフトウェアには切り替わらず、エンコード要求は失敗します（例: 書き出しで「エンコードできません」と表示）。アプリにソフトウェアエンコーダー（x264など）があればそちらを使ってください。ハードウェアデコードには影響しません。再度有効にするには`-wex-tgl-hwenc`を追加します。
 - 一部のCompute負荷や動画の並列処理でGPUが停止する問題が残っています。
 - Big Surの低遅延ハードウェアH.264エンコードでは、フレームが欠落する場合があります。
 - 検証したAlder Lake-H機では、Big Sur〜Tahoeで低遅延ハードウェアH.264のセッション作成が失敗します。
 - Safari動画で時折コマ落ちします。FairPlay保護コンテンツは未対応です。
 - 同時表示は最大3画面です。検証構成を超える解像度は未検証です。
-- `-wex-edp-keep`では、`-wex-edp-blank`なしのディスプレイのスリープや、リフレッシュレート・色深度の異なるモードではパネルリンクを再トレーニングするため、内蔵画面が消えることがあります。`-wex-edp-blank`で表示ハードウェアの電源が切れるシステムのスリープは未検証です。
 - 一部の端子配線・輝度制御方式、MST、Thunderbolt管理の出力は未対応です。
 
 ### ロードマップ
@@ -160,7 +137,7 @@ WhateverXeはWhateverGreenの著作権表示とBSD-3-Clauseライセンスを継
 
 Xeグラフィックスの取り組みを公開している[JulioNectar/XPS13Plus](https://github.com/JulioNectar/Hackintosh-XPS13Plus-IrisXe-Tahoe)に感謝します。同リポジトリのcompiler adapterとLLVM bridgeを、WhateverXe GraphicsのOS標準AIR変換の参考にしました。
 
-内蔵パネルの対応では、[WhateverXe-RaptorLakeP](https://github.com/samranahmad09/WhateverXe-RaptorLakeP)、[X1Carbon-G11](https://github.com/dssoftx/Hackintosh-X1Carbon-G11-IrisXe-Tahoe)、XPS13Plus、[Linux i915の表示ソース](https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/i915/display)も、ハードウェアの挙動と実装の比較に参照しています。ファームウェアのパネルリンクの維持は、[NootedGreen](https://github.com/sgiammori/NootedGreen)のファームウェアリンクモードとLinux i915のfastbootに倣っています。`-wex-edp-blank`は、[vikenzo196](https://github.com/vikenzo196/WhateverXe)のディスプレイスリープ修正（issue #53）に倣っています。
+内蔵パネルの対応では、[WhateverXe-RaptorLakeP](https://github.com/samranahmad09/WhateverXe-RaptorLakeP)、[X1Carbon-G11](https://github.com/dssoftx/Hackintosh-X1Carbon-G11-IrisXe-Tahoe)、XPS13Plus、[Linux i915の表示ソース](https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/i915/display)も、ハードウェアの挙動と実装の比較に参照しています。
 
 eDPの起動引継ぎ・初期化の修正では、[ann0see](https://github.com/ann0see/WhateverXe/tree/522c0a1bd60b9beac66e00dfd7414823680639dd)、[belugaa-01](https://github.com/belugaa-01/WhateverXe-Patched)、[Thatisjigen](https://github.com/Thatisjigen/WhateverXe)、[zsz-of](https://github.com/zsz-of/WhateverXe)の報告とpatchも参照しています。
 
