@@ -11,7 +11,6 @@
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
 #include <IOKit/pci/IOPCIDevice.h>
-void g15KbdWakeInit(); // kern_g15_kbdwake.cpp: o teclado acorda o Deep Idle
 static size_t hostInstructionSize(const uint8_t *bytes,size_t length) {
  uint8_t code[32] {};memcpy(code,bytes,length<sizeof(code)?length:sizeof(code));
  Disassembler::hde_t ins {};
@@ -35,6 +34,19 @@ static const char *backlightPath[] { "/System/Library/Extensions/AppleBacklight.
 static KernelPatcher::KextInfo backlight { "com.apple.driver.AppleBacklight",backlightPath,arrsize(backlightPath),{true},{},KernelPatcher::KextInfo::Unloaded };
 static const char *surfacePath[] { "/System/Library/Extensions/IOSurface.kext/Contents/MacOS/IOSurface" };
 static KernelPatcher::KextInfo surface { "com.apple.iokit.IOSurface",surfacePath,arrsize(surfacePath),{true},{},KernelPatcher::KextInfo::Unloaded };
+// AppleHDAController, loaded at runtime by SimpleHDA (Tahoe) or from SLE.
+static const char *hdaControllerPath[] {
+ "/EFI/OC/Kexts/SimpleHDA.kext/Contents/Resources/Payload/AppleHDA.kext/Contents/PlugIns/AppleHDAController.kext/Contents/MacOS/AppleHDAController",
+ "/System/Library/Extensions/AppleHDA.kext/Contents/PlugIns/AppleHDAController.kext/Contents/MacOS/AppleHDAController" };
+static KernelPatcher::KextInfo hdaController { "com.apple.driver.AppleHDAController",hdaControllerPath,arrsize(hdaControllerPath),{true},{},KernelPatcher::KextInfo::Unloaded };
+bool wexHDADeferProcess(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+static const char *hdaMainPath[] {
+ "/EFI/OC/Kexts/SimpleHDA.kext/Contents/Resources/Payload/AppleHDA.kext/Contents/MacOS/AppleHDA",
+ "/System/Library/Extensions/AppleHDA.kext/Contents/MacOS/AppleHDA" };
+static KernelPatcher::KextInfo hdaMain { "com.apple.driver.AppleHDA",hdaMainPath,arrsize(hdaMainPath),{true},{},KernelPatcher::KextInfo::Unloaded };
+bool wexHDAMainProcess(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+bool wexFBNotifyTraceProcess(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+void wexResolveAccelFence(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
 void XeHost::init() {
  callbackHost=this;
  // Copy the firmware tables while the boot firmware still owns them. This
@@ -47,9 +59,10 @@ void XeHost::init() {
  lilu.onKextLoadForce(&accelFamily);
  lilu.onKextLoadForce(&backlight);
  lilu.onKextLoadForce(&surface);
+ if(checkKernelArgument("-wex-hda-defer") || checkKernelArgument("-wex-hda-reprobe") || checkKernelArgument("-wex-hda-trace") || checkKernelArgument("-wex-hda-regfx") || checkKernelArgument("-wex-hda-discover") || checkKernelArgument("-wex-hda-allpins") || checkKernelArgument("-wex-hdmi-audio"))lilu.onKextLoadForce(&hdaController);
+ if(checkKernelArgument("-wex-hda-trace") || checkKernelArgument("-wex-hda-discover") || checkKernelArgument("-wex-hda-allpins") || checkKernelArgument("-wex-hdmi-audio"))lilu.onKextLoadForce(&hdaMain);
  xe.init();
  XeDataAccess::init();
- g15KbdWakeInit();
 }
 void XeHost::captureFirmware() {
  auto info=DeviceInfo::create();if(!info)return;
@@ -134,6 +147,8 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   processKernel(patcher);
  }
  if(!active)return;
+ if(hdaController.loadIndex==index) {wexHDADeferProcess(patcher,index,address,size);return;}
+ if(hdaMain.loadIndex==index) {wexHDAMainProcess(patcher,index,address,size);return;}
  if(xe.isIntelProvider(index)) {
   // Donor imports exist before their native start, but Lilu's already-loaded
   // kmod walk need not notify their provider first. Resolve its exports before
@@ -164,6 +179,7 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   return;
  }
  if(accelFamily.loadIndex==index) {
+  wexResolveAccelFence(patcher,index,address,size); // GPU-reset error reporting (kern_xe.cpp)
   if(!systemWakeRecovery || accelSeen)return;
   // Only the first loop of system_will_sleep(false) opens mode changes.
   // Leave its subsequent orphan cleanup and the hardware sleep phase native.
@@ -218,6 +234,7 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
  if(graphics.loadIndex==index) {
   if(graphicsSeen)return;
   graphicsSeen=true;
+  wexFBNotifyTraceProcess(patcher,index,address,size);
   if(systemWakeRecovery) {
    const char *sym="__ZN13IOFramebuffer16setWSAAAttributeEjj";
    // Lilu resolves the symbol, verifies the image range, and builds the

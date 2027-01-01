@@ -10,6 +10,62 @@ constexpr uint32_t Capacity = 12;
 constexpr uint32_t ResetIndex = Capacity - 1;
 constexpr uint64_t Sentinel = UINT64_MAX;
 
+// S0 Deep Idle wake planner (opt-in via -wex-s0-csb-resync).
+// Preserve the hardware CSB only when GFX_MODE bit 3 is intact and the idle
+// hardware write pointer, HWS tail, software head and active bank match the
+// pre-sleep snapshot; otherwise re-arm GFX_MODE bit 3 (if lost) and reinitialize.
+enum class WakeAction : uint8_t { Initialize, Preserve, RearmAndInitialize };
+struct WakeBaseline {
+	uint32_t pointer {}, tail {}, head {}, active {};
+	bool valid {};
+};
+struct WakePlan {
+	WakeAction action {WakeAction::Initialize};
+	bool restoreMode {};
+};
+constexpr bool hasCSB12Mode(uint32_t mode) {
+	return mode != UINT32_MAX && (mode & 8U) != 0;
+}
+constexpr WakePlan planMode(uint32_t mode, uint32_t modeAtInit) {
+	if (mode == UINT32_MAX || hasCSB12Mode(mode))
+		return {WakeAction::Initialize, false};
+	return {WakeAction::RearmAndInitialize,
+	        modeAtInit == UINT32_MAX || hasCSB12Mode(modeAtInit)};
+}
+inline WakePlan planWake(const WakeBaseline &prior, uint32_t pointer,
+                         uint32_t tail, uint32_t mode,
+                         uint32_t softwareHead, uint32_t active,
+                         uint32_t modeAtInit) {
+	const auto modePlan = planMode(mode, modeAtInit);
+	if (modePlan.action == WakeAction::RearmAndInitialize || mode == UINT32_MAX)
+		return modePlan;
+	if (pointer == UINT32_MAX)
+		return {WakeAction::Initialize, false};
+	const uint32_t write = pointer & 0xFU;
+	if (!prior.valid || write >= Capacity || tail >= Capacity ||
+	    softwareHead >= Capacity || pointer != prior.pointer ||
+	    write != prior.tail || write != tail ||
+	    write != softwareHead || softwareHead != prior.head ||
+	    active != prior.active)
+		return {WakeAction::Initialize, false};
+	return {WakeAction::Preserve, false};
+}
+template<class IO>
+uint32_t readTail(IO &io) {
+	if (!io.mmioTail)
+		return io.readHWSPLastWrite();
+	io.acquire();
+	return io.readMMIOPointer() & 0xFU;
+}
+template<class IO>
+bool ensureCSB12Mode(const WakePlan &plan, IO &io, uint32_t &modeAfter) {
+	if (plan.restoreMode) {
+		io.writeMode(0x00080008U);
+		modeAfter = io.readMode();
+	}
+	return hasCSB12Mode(modeAfter);
+}
+
 // Mask only the Gen11+ read/write fields defined in intel_lrc_reg.h.
 // r92's broad 0xffff mask also cleared bits15:12 (observed 7 -> 0),
 // after which HWSP and indexed-MMIO events appeared one slot apart.
@@ -33,7 +89,7 @@ struct Identity {
 enum class Kind : uint8_t {
 	Invalid, IdleToActive, PreemptToIdle, IdlePreempt,
 	NewQueueComplete, NewQueueWait, NewQueuePreempt, LiteRestore,
-	ElementComplete, ElementWait,
+	ElementComplete, ElementWait, ElementSameContext,
 	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt
 };
 
@@ -82,10 +138,12 @@ inline Event classify(uint64_t raw) {
 			if (!event.detail) event.kind = Kind::ElementComplete;
 			else if (event.detail <= 4) event.kind = Kind::ElementWait;
 		} else if (!event.detail) {
-			// Same context in both ELSP elements: element 0 completed and the
-			// hardware continued with element 1. Without "switched to new
-			// queue" this is a completion, not a lite restore.
-			event.kind = Kind::ElementComplete;
+			// Element 0 completed and element 1 carries the SAME context identity
+			// (the donor submits one context in both ELSP ports and never varies
+			// the counter). Not lite restore: no new-queue bit. Never dispatched
+			// from the raw event alone; the caller must prove both exec-list
+			// elements hold this context (9720 r113 panic at 2.76M events).
+			event.kind = Kind::ElementSameContext;
 		}
 	}
 	return event;
@@ -103,23 +161,48 @@ inline LegacyEntry legacyEntry(const Event &event) {
 	const bool sameSubmission = event.away == event.to;
 	uint32_t flags = !awayValid && toValid ? 1 : 0;
 	if (event.detail == 5 || (awayValid && event.newQueue)) flags |= 2;
-	if (awayValid && toValid && !event.newQueue) flags |= 4;
+	if (awayValid && toValid && !sameSubmission && !event.newQueue) flags |= 4;
 	if (awayValid && !toValid && !event.newQueue) flags |= 8;
 	if (awayValid && !event.detail) flags |= 0x10;
 	if (event.detail == 1) flags |= 0x20;
 	if (event.detail == 2) flags |= 0x40;
 	if (event.detail == 3) flags |= 0x100;
 	if (event.detail == 4) flags |= 0x80;
-	if (awayValid && sameSubmission && event.newQueue) flags |= 0x8000;
+	if (awayValid && sameSubmission) flags |= 0x8000;
 	flags |= (lo & 4) << 9;
 	const uint32_t identity = ((lo & 0xF8) << 26) | ((lo << 10) & 0x3F0000)
 		| ((hi >> 3) & 0x1F800000) | ((hi >> 10) & 0xFFE0) | ((hi >> 12) & 7);
 	return {flags, identity};
 }
 
+// Opt-in same-context ElementComplete handling (-wex-s0-csb-resync, #171 c4):
+// donor scheduler can submit the same hardware context in both ELSP ports;
+// element 0 completing into element 1 of the same context has away==to with
+// newQueue=0 and detail=0. Keep default classify()/legacyEntry() unchanged.
+inline Event classifyS0(uint64_t raw) {
+	auto event = classify(raw);
+	if (event.kind == Kind::Invalid && raw != Sentinel &&
+	    !event.newQueue && !event.away.idle() && event.away == event.to && !event.detail)
+		event.kind = Kind::ElementComplete;
+	return event;
+}
+inline LegacyEntry legacyEntryS0(const Event &event) {
+	auto entry = legacyEntry(event);
+	// xps-unified: classify() already returns ElementSameContext for this raw
+	// (4a63da2), dispatched only after the exec list proves it; keep that path's
+	// flags. Adjust only an event classifyS0() itself promoted.
+	if (event.kind == Kind::ElementComplete &&
+	    !event.away.idle() && event.away == event.to && !event.newQueue) {
+		entry.flags |= 4U;
+		entry.flags &= ~0x8000U;
+	}
+	return entry;
+}
+
 enum class Handler : uint8_t {
 	Invalid, IdleToActive, NewQueue, ElementSwitch, ActiveToIdle,
-	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch
+	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch,
+	SameContextElementSwitch
 };
 
 // The native handlers retain detail4 in their dependency wait queue and skip
@@ -137,6 +220,7 @@ inline Handler handlerFor(const Event &event) {
 		case Kind::NewQueueComplete: case Kind::NewQueueWait:
 		case Kind::NewQueuePreempt: case Kind::LiteRestore: return Handler::NewQueue;
 		case Kind::ElementComplete: return Handler::ElementSwitch;
+		case Kind::ElementSameContext: return Handler::SameContextElementSwitch;
 		case Kind::ElementWait: return nativeSemaphoreWait(event)
 			? Handler::ElementSwitch : Handler::IncompleteElementSwitch;
 		case Kind::ActiveToIdleComplete: return Handler::ActiveToIdle;
