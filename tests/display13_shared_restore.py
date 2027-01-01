@@ -15,8 +15,6 @@ code=r'''
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_fb_irq.hpp"
 #include "kern_display13_dbuf.hpp"
-#include "kern_display13_resume_park.hpp"
-#include "kern_display13_output_wiring.hpp"
 #include "kern_display13_clock.hpp"
 #include <cassert>
 #include <vector>
@@ -29,7 +27,6 @@ struct Display13FBBootIO {
  Map *map;bool readable(uint32_t r){return r<0x1000000;}
  uint32_t read(uint32_t r){return reject && r==0x42084 ? map->regs[r/4]&~(1U<<30):map->regs[r/4];}
 };
-struct Display13FBResumeParkIO : Display13FBBootIO {explicit Display13FBResumeParkIO(Map *m):Display13FBBootIO{m}{} bool write(uint32_t r,uint32_t v){map->regs[r/4]=v;return true;} void delay(){}};
 using Display13FBPowerIO=Display13FBBootIO;
 bool denyPrepare=false,irqRestored=false;
 struct Display13FBClockIO:Display13FBBootIO {
@@ -66,19 +63,7 @@ template<class F>Display13Power::Result modelRestore(Display13FBBootIO&,Display1
 }
 bool modelPublish(Display13Power::NativeBridge&,void*,unsigned,void*,unsigned){return true;}
 using mach_vm_address_t=uintptr_t;
-static bool display13DC9PwrOffRequested(){return false;}
-struct Display13DC9IO { Map *map; };
-namespace Display13DC9PwrOff {
- struct State { bool poweredDown=false,colorRestoredOnWake=false; int snapshot=0; };
- static void exitDC9(Display13DC9IO&){}
- static void restorePpsDelaysIfZero(Display13DC9IO&,const int&){}
- static void restoreColorState(Display13DC9IO&,State&,bool){}
-}
-static Display13DC9PwrOff::State display13DC9State;
-// xps-mobile-xelp: -wex-resume-park hibernation park (opt-in, off here).
-bool checkKernelArgument(const char*){return false;}
 struct XE {
- Display13OutputWiring adlnOutputWiring;
  bool display13FBLifecycleHooksReady=true;uintptr_t adlnWorkLoopInGate=0,adlnWorkLoopTryClose=0,adlnWorkLoopOpen=0;
  bool restoreDisplay13ResourcesLocked(void*,bool);
  bool enableDisplay13EngineLocked(void*) {
