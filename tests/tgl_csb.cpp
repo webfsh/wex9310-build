@@ -1,0 +1,389 @@
+// CPU-only tests: clang++ -std=c++14 -fsanitize=address,undefined tests/tgl_csb.cpp
+#include "../WhateverXe/kern_tgl_csb.hpp"
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+using namespace TGLCSB;
+
+struct IO {
+	std::array<uint64_t, Capacity> slots {};
+	std::array<uint64_t, 16> mmio {};
+	uint32_t tail {ResetIndex}, tailReads {}, entryReads {}, mmioReads {}, writes {}, delays {};
+	uint64_t clock {}, publishAt {UINT64_MAX}, publishValue {0x123456789abcdef0ULL};
+	uint32_t publishIndex {};
+	bool fenced {}, advanceClock {true};
+	std::vector<unsigned> resetOrder;
+	void resetPointers(uint32_t n) { assert(n == 11); resetOrder.push_back(1); }
+	void writeTail(uint32_t n) { tail = n; resetOrder.push_back(2); }
+	void flushEntriesAndTail() { resetOrder.push_back(3); }
+	uint32_t readTail() { ++tailReads; fenced = false; return tail; }
+	void readFence() { fenced = true; }
+	uint64_t nowNs() { return clock; }
+	void delayUs(unsigned n) {
+		assert(n == 1); ++delays;
+		if (advanceClock) clock += 1000;
+		if (clock >= publishAt) slots[publishIndex] = publishValue;
+	}
+	uint64_t readEntry(uint32_t i) { assert(fenced); ++entryReads; return slots.at(i); }
+	void writeEntry(uint32_t i, uint64_t n) { slots.at(i) = n; ++writes; }
+	uint64_t readMMIO64(uint32_t offset) {
+		assert(fenced && offset % 8 == 0); ++mmioReads;
+		return mmio.at(offset / 8);
+	}
+};
+
+struct Consumer {
+	IO &io;
+	explicit Consumer(IO &source) : io(source) {}
+	std::vector<Sample> samples;
+	unsigned rejectAt {99};
+	bool operator()(const Sample &sample) {
+		assert(io.slots.at(sample.index) == Sentinel);
+		samples.push_back(sample);
+		return samples.size() != rejectAt;
+	}
+};
+
+static void fresh(State &state, IO &io) {
+	initialize(state, io);
+	assert(state.head == 11 && state.error == Error::None && io.tail == 11);
+	assert((io.resetOrder == std::vector<unsigned>{1, 2, 3, 1}));
+	for (auto v : io.slots) assert(v == Sentinel);
+	io.writes = 0;
+}
+
+static void eventTests() {
+	const unsigned idle = 0x7FF;
+	auto check = [](unsigned away, unsigned to, bool newQueue, unsigned detail,
+	                Kind expected, unsigned awayCounter = 0, unsigned toCounter = 0) {
+		const uint64_t raw = (static_cast<uint64_t>(away << 15 | awayCounter << 26 | detail) << 32)
+			| to << 15 | toCounter << 26 | static_cast<unsigned>(newQueue);
+		const auto event = classify(raw);
+		assert(event.raw == raw && event.kind == expected);
+		assert(event.away.id == away && event.to.id == to);
+		assert(event.away.counter == awayCounter && event.to.counter == toCounter);
+		assert(event.detail == detail && event.newQueue == newQueue);
+	};
+	check(idle, 0xAB, true, 0, Kind::IdleToActive); // PRM1
+	for (unsigned detail = 0; detail <= 5; ++detail)
+		check(0xAB, idle, true, detail, Kind::PreemptToIdle); // PRM2
+	for (unsigned detail = 0; detail <= 15; ++detail) {
+		check(idle, idle, true, detail, Kind::IdlePreempt); // PRM3 detail X
+		check(0xAB, 0xAB, true, detail, Kind::LiteRestore); // PRM7 detail N/A
+	}
+	check(0xAB, 0x7BC, true, 0, Kind::NewQueueComplete); // PRM4
+	check(0xAB, 0x7BC, true, 5, Kind::NewQueuePreempt); // PRM5
+	for (unsigned detail = 1; detail <= 4; ++detail) {
+		check(0xAB, 0x7BC, true, detail, Kind::NewQueueWait); // PRM6
+		check(0xAB, 0x7AC, false, detail, Kind::ElementWait); // PRM9
+		check(0xAB, idle, false, detail, Kind::ActiveToIdleWait); // PRM10
+	}
+	// Captured r117 RCS event: ID6 -> idle, signal semaphore wait, NOT complete.
+	const auto semaphore = classify(0x0003000403FF8004ULL);
+	assert(nativeSemaphoreWait(semaphore));
+	assert(handlerFor(semaphore) == Handler::ActiveToIdle);
+	assert(legacyEntry(semaphore).flags == 0x888);
+	assert(legacyEntry(semaphore).identity == 0xC0);
+	assert(handlerFor(classify(0x0003000400038004ULL)) == Handler::ElementSwitch);
+	for (unsigned detail = 1; detail <= 5; ++detail) {
+		const auto raw = (static_cast<uint64_t>(0x30000 | detail) << 32) | 0x03FF8004;
+		assert(handlerFor(classify(raw)) == (detail == 4
+			? Handler::ActiveToIdle : Handler::IncompleteToIdle));
+	}
+	check(0xAB, 0x7AC, false, 0, Kind::ElementComplete); // PRM8
+	check(0xAB, idle, false, 0, Kind::ActiveToIdleComplete); // PRM10
+	check(0xAB, idle, false, 5, Kind::ActiveToIdlePreempt); // PRM10 footnote
+	// Same context ID with distinct submission counters is not lite restore.
+	check(2, 2, true, 0, Kind::NewQueueComplete, 0, 1);
+	check(2, 2, false, 0, Kind::ElementComplete, 0, 1);
+	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
+	// Captured r82 event3 / 9720 r113 (ID6->ID6): no new queue, detail0. Distinct
+	// kind whose handler requires exec-list proof; never a plain ElementSwitch.
+	assert(classify(0x0001000000010000ULL).kind == Kind::ElementSameContext);
+	assert(handlerFor(classify(0x0003000000030000ULL)) == Handler::SameContextElementSwitch);
+	for (unsigned detail = 1; detail <= 15; ++detail)
+		check(6, 6, false, detail, Kind::Invalid);
+	for (unsigned detail = 6; detail <= 15; ++detail) {
+		check(1, 2, false, detail, Kind::Invalid);
+		check(1, idle, true, detail, Kind::Invalid);
+	}
+	check(idle, 1, false, 0, Kind::Invalid);
+	check(1, 2, false, 5, Kind::Invalid);
+	assert(classify(Sentinel).kind == Kind::Invalid);
+	// Payload metadata survives classification, even when a handler ignores it.
+	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
+	assert(metadata.engineClass == 7 && metadata.engineInstance == 47);
+	assert(metadata.semaphoreWaitMode && metadata.waitDetail == 120);
+}
+
+static void s0WakeTests() {
+	struct ModeIO {
+		uint32_t mode {0}, hwspTail {5}, mmioPointer {0x7003U};
+		unsigned writes {}, acquires {};
+		bool mmioTail {false}, rejectWrite {false};
+		void acquire() { ++acquires; }
+		uint32_t readHWSPLastWrite() const { return hwspTail; }
+		uint32_t readMMIOPointer() const { return mmioPointer; }
+		uint32_t readMode() const { return mode; }
+		void writeMode(uint32_t value) {
+			++writes;
+			assert(value == 0x00080008U);
+			if (!rejectWrite) mode = (mode & ~8U) | (value & 8U);
+		}
+	};
+	// TGLCSB::readTail chooses HWSP vs MMIO pointer without extra forcewake.
+	{
+		ModeIO io;
+		assert(readTail(io) == 5 && io.acquires == 0);
+		io.mmioTail = true;
+		assert(readTail(io) == 3 && io.acquires == 1);
+	}
+	// Preserve when GFX_MODE bit 3 is intact and drained state matches snapshot.
+	for (uint32_t idx = 0; idx < Capacity; ++idx) {
+		for (uint32_t active = 0; active <= 1; ++active) {
+			const uint32_t ptr = 0x7000U | (idx << 8) | idx;
+			const WakeBaseline prior {ptr, idx, idx, active, true};
+			const auto plan = planWake(prior, ptr, idx, 8U, idx, active, 8U);
+			assert(plan.action == WakeAction::Preserve && !plan.restoreMode);
+			ModeIO io; io.mode = 8U; uint32_t after = io.mode;
+			assert(ensureCSB12Mode(plan, io, after) && after == 8U && io.writes == 0);
+		}
+	}
+	// Lost GFX_MODE bit 3 on a previously initialized engine re-arms 0x00080008.
+	{
+		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
+		const auto plan = planWake(prior, 0x7303U, 3U, 0U, 3U, 0U, 8U);
+		assert(plan.action == WakeAction::RearmAndInitialize && plan.restoreMode);
+		ModeIO io; io.mode = 0U; uint32_t after = io.mode;
+		assert(ensureCSB12Mode(plan, io, after) && after == 8U && io.writes == 1);
+	}
+	// Regression: render-domain gpuRestart or wake before an engine's first
+	// submission clears GFX_MODE to 0 while modeAtInit is still UINT32_MAX.
+	// planMode/planWake must re-arm bit 3 instead of latching Unavailable.
+	{
+		const auto initPlan = planMode(0U, UINT32_MAX);
+		assert(initPlan.action == WakeAction::RearmAndInitialize && initPlan.restoreMode);
+		ModeIO mio; mio.mode = 0U; uint32_t after = mio.mode;
+		assert(ensureCSB12Mode(initPlan, mio, after) && after == 8U && mio.writes == 1);
+		State state; IO io; fresh(state, io); Consumer accept {io};
+		assert(drain(state, io, accept) == Error::None);
+
+		const WakeBaseline none {};
+		const auto wakePlan = planWake(none, 0x7007U, 11U, 0U, 11U, 0U, UINT32_MAX);
+		assert(wakePlan.action == WakeAction::RearmAndInitialize && wakePlan.restoreMode);
+	}
+	// Hardware rejecting bit-3 write fails ensureCSB12Mode cleanly.
+	{
+		const auto plan = planMode(0U, UINT32_MAX);
+		ModeIO io; io.mode = 0U; io.rejectWrite = true; uint32_t after = io.mode;
+		assert(!ensureCSB12Mode(plan, io, after) && after == 0U && io.writes == 1);
+	}
+	// Explicit non-CSB12 modeAtInit=0 never forces bit 3.
+	{
+		const auto plan = planMode(0U, 0U);
+		assert(plan.action == WakeAction::RearmAndInitialize && !plan.restoreMode);
+		ModeIO io; io.mode = 0U; uint32_t after = io.mode;
+		assert(!ensureCSB12Mode(plan, io, after) && after == 0U && io.writes == 0);
+	}
+	// Unreadable MMIO (mode == UINT32_MAX) never writes modeReg.
+	{
+		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
+		const auto p1 = planMode(UINT32_MAX, 8U);
+		const auto p2 = planWake(prior, 0x7303U, 3U, UINT32_MAX, 3U, 0U, 8U);
+		assert(p1.action == WakeAction::Initialize && !p1.restoreMode);
+		assert(p2.action == WakeAction::Initialize && !p2.restoreMode);
+		ModeIO io; io.mode = UINT32_MAX; uint32_t after = io.mode;
+		assert(!ensureCSB12Mode(p2, io, after) && io.writes == 0);
+	}
+	// Any snapshot mismatch or hardware reset falls back to Initialize.
+	{
+		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
+		assert(planWake({}, 0x7303U, 3U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, UINT32_MAX, 3U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, 0x0F0F0B0BU, 11U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, 0x730CU, 12U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, 0x7303U, 4U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, 0x7303U, 3U, 8U, 4U, 0U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, 0x7303U, 3U, 8U, 3U, 1U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, 0x7303U, 12U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
+		assert(planWake(prior, 0x7303U, 3U, 8U, 12U, 0U, 8U).action == WakeAction::Initialize);
+	}
+	// Same-context element switch (#171 c4): xps-unified's default classify()
+	// already returns ElementSameContext (4a63da2, dispatched only when the exec
+	// list proves it). classifyS0() and legacyEntryS0() must leave it unchanged.
+	{
+		const uint64_t sameCtx = 0x0001000000010000ULL;
+		const auto event = classifyS0(sameCtx);
+		assert(event.kind == Kind::ElementSameContext && classify(sameCtx).kind == Kind::ElementSameContext);
+		assert(handlerFor(event) == Handler::SameContextElementSwitch);
+		assert(legacyEntryS0(event).flags == legacyEntry(event).flags);
+		assert(legacyEntryS0(event).identity == legacyEntry(event).identity);
+		// Non-zero detail, Sentinel, and idle->idle remain Invalid.
+		for (unsigned detail = 1; detail <= 15; ++detail)
+			assert(classifyS0(sameCtx | (static_cast<uint64_t>(detail) << 32)).kind == Kind::Invalid);
+		assert(classifyS0(Sentinel).kind == Kind::Invalid);
+		assert(classifyS0(0x03FF800003FF8000ULL).kind == Kind::Invalid);
+		// Normal LiteRestore (newQueue=1) and distinct ElementComplete are unchanged.
+		const auto lite = classifyS0(sameCtx | 1ULL);
+		assert(lite.kind == Kind::LiteRestore);
+		assert(legacyEntryS0(lite).flags == legacyEntry(lite).flags);
+		assert((legacyEntryS0(lite).flags & 0x8000U) != 0 && (legacyEntryS0(lite).flags & 4U) == 0);
+		const auto elem = classifyS0(0x0001000000018000ULL);
+		assert(elem.kind == Kind::ElementComplete);
+		assert(legacyEntryS0(elem).flags == legacyEntry(elem).flags);
+	}
+}
+
+int main(int argc, char **argv) {
+	// The external exact-donor audit uses this to compare ABI translation.
+	if (argc == 2) {
+		const auto event = classify(strtoull(argv[1], nullptr, 16));
+		const auto entry = legacyEntry(event);
+		printf("%08x:%08x\n", entry.identity, entry.flags);
+		return 0;
+	}
+	eventTests();
+	s0WakeTests();
+	// Model masked-register semantics, including r89's observed 0x7007.
+	// Only documented read/write fields may change. This does not model GPU
+	// ring behavior; the predicted HWSP/MMIO alignment needs a live test.
+	for (unsigned old = 0; old <= 0xFFFF; ++old) {
+		const auto write = pointerResetWrite(ResetIndex);
+		const auto mask = write >> 16;
+		const auto after = (old & ~mask) | (write & mask);
+		assert((after & 0x0F0F) == 0x0B0B);
+		assert((after & 0xF0F0) == (old & 0xF0F0));
+		if (old == 0x7007) assert(after == 0x7B0B);
+	}
+	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
+	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
+	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::SameContextElementSwitch);
+	for (unsigned detail = 1; detail <= 4; ++detail) {
+		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x10000))
+			== Handler::IncompleteElementSwitch);
+	}
+	// Feed the historical sequence through intake and classification together.
+	// Event3 (ID2 -> ID2, no new queue) is element 0 -> element 1 of one context.
+	// It is never skipped or turned into lite restore: without exec-list proof
+	// the caller rejects it and event4 stays undispatched; with proof (both ELSP
+	// elements hold ID2) it is an element switch and the sequence drains.
+	for (const bool proven : {false, true}) {
+		State state; IO io; fresh(state, io); io.tail = 4;
+		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
+			0x03FF800000010001ULL, 0x0001000000010000ULL, 0x0001000003FF8000ULL};
+		for (unsigned i = 0; i < 5; ++i) io.slots[i] = sequence[i];
+		unsigned accepted = 0, rejected = 0;
+		auto accept = [&](const Sample &sample) {
+			const auto kind = classify(sample.raw).kind;
+			if (kind == Kind::Invalid || (kind == Kind::ElementSameContext && !proven))
+				{ ++rejected; return false; }
+			++accepted; return true;
+		};
+		if (!proven) {
+			assert(drain(state, io, accept) == Error::Rejected);
+			assert(accepted == 3 && rejected == 1 && state.head == 3);
+			assert(io.slots[4] == sequence[4]);
+			assert(drain(state, io, accept) == Error::Rejected && rejected == 1);
+		} else {
+			assert(drain(state, io, accept) == Error::None);
+			assert(accepted == 5 && rejected == 0 && state.head == 4);
+		}
+	}
+	// Independent expected modular order for every valid head/tail combination.
+	for (unsigned head = 0; head < 12; ++head) {
+		for (unsigned tail = 0; tail < 12; ++tail) {
+			State state; IO io; fresh(state, io); Consumer accept {io};
+			state.head = head; io.tail = tail;
+			for (unsigned i = 0; i < 12; ++i) io.slots[i] = 0x100000000ULL + i;
+			assert(drain(state, io, accept) == Error::None);
+			assert(accept.samples.size() == (tail + 12 - head) % 12);
+			for (unsigned i = 0; i < accept.samples.size(); ++i) {
+				assert(accept.samples[i].index == (head + 1 + i) % 12);
+				assert(accept.samples[i].raw == 0x100000000ULL + accept.samples[i].index);
+			}
+			assert(io.tailReads == 1 && io.mmioReads == 0 && io.delays == 0);
+			assert(io.writes == accept.samples.size());
+			const auto count = accept.samples.size();
+			assert(drain(state, io, accept) == Error::None && accept.samples.size() == count);
+		}
+	}
+	// Tail visible before the entry; bounded HWSP retry recovers the later write.
+	for (unsigned delay = 1; delay <= 10; ++delay) {
+		State state; IO io; fresh(state, io); Consumer accept {io};
+		io.tail = 0; io.publishAt = delay * 1000;
+		assert(drain(state, io, accept) == Error::None);
+		assert(accept.samples[0].raw == io.publishValue);
+		assert(accept.samples[0].source == Source::RetriedHWSP);
+		assert(io.delays == delay && io.mmioReads == 0);
+	}
+	// Independent PRM bank offsets. Invalid gap contents must never be selected.
+	const unsigned offsets[12] {0,8,16,24,32,40,80,88,96,104,112,120};
+	for (unsigned index = 0; index < 12; ++index) {
+		State state; IO io; fresh(state, io); Consumer accept {io};
+		state.head = (index + 11) % 12; io.tail = index;
+		io.mmio.fill(Sentinel); io.mmio[offsets[index] / 8] = 0x200000000ULL + index;
+		assert(drain(state, io, accept) == Error::None);
+		assert(accept.samples[0].raw == 0x200000000ULL + index);
+		assert(accept.samples[0].source == Source::MMIO && io.delays == 10);
+	}
+	// Unavailable data is terminal until reset; no handler or repeated dispatch.
+	{
+		State state; IO io; fresh(state, io); Consumer accept {io};
+		io.tail = 0; io.mmio.fill(Sentinel); io.advanceClock = false;
+		assert(drain(state, io, accept) == Error::Unavailable && io.delays == 10);
+		assert(state.head == 11 && accept.samples.empty() && io.writes == 0);
+		const auto reads = io.entryReads;
+		assert(drain(state, io, accept) == Error::Unavailable && io.entryReads == reads);
+	}
+	// Rejection must not process the rest of the batch or replay consumed work.
+	{
+		State state; IO io; fresh(state, io); Consumer accept {io};
+		io.tail = 3; io.slots.fill(0x1234); accept.rejectAt = 2;
+		assert(drain(state, io, accept) == Error::Rejected);
+		assert(state.head == 1 && accept.samples.size() == 2 && io.slots[2] == 0x1234);
+		assert(drain(state, io, accept) == Error::Rejected && accept.samples.size() == 2);
+		io.resetOrder.clear(); fresh(state, io);
+		assert(drain(state, io, accept) == Error::None && accept.samples.size() == 2);
+	}
+	for (unsigned bad : {12U, 15U, UINT32_MAX}) {
+		State state; IO io; fresh(state, io); Consumer accept {io}; io.tail = bad;
+		assert(drain(state, io, accept) == Error::InvalidPointer && io.entryReads == 0);
+	}
+	// Several wraps with reuse must deliver new immutable values exactly once.
+	{
+		State state; IO io; fresh(state, io); Consumer accept {io};
+		for (unsigned sequence = 0; sequence < 48; ++sequence) {
+			io.tail = sequence % 12;
+			io.slots[io.tail] = 0x100000000ULL + sequence;
+			assert(drain(state, io, accept) == Error::None);
+			assert(accept.samples.size() == sequence + 1);
+			assert(accept.samples.back().raw == 0x100000000ULL + sequence);
+		}
+	}
+	// Tail is a snapshot: arrivals during dispatch belong to the next batch.
+	{
+		State state; IO io; fresh(state, io);
+		io.tail = 0; io.slots[0] = 42;
+		unsigned calls = 0;
+		auto accept = [&](const Sample &sample) {
+			assert(sample.index == calls && sample.raw == 42 + calls);
+			++calls;
+			if (calls == 1) { io.slots[1] = 43; io.tail = 1; }
+			return true;
+		};
+		assert(drain(state, io, accept) == Error::None && calls == 1);
+		assert(drain(state, io, accept) == Error::None && calls == 2);
+	}
+	{
+		State state; IO io; fresh(state, io); Consumer accept {io}; state.head = 12;
+		assert(drain(state, io, accept) == Error::InvalidPointer && io.entryReads == 0);
+	}
+	{
+		State state; IO io; Consumer accept {io};
+		assert(drain(state, io, accept) == Error::NotInitialized && io.tailReads == 0);
+	}
+	puts("CSB intake and PRM event classification passed, including r82 rejection without replay");
+}
