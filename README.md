@@ -2,6 +2,9 @@
 
 [日本語](README_ja.md)
 
+> **This fork (`xps-unified`)** carries one WhateverXe build for the Dell **XPS 13 Plus 9320** (Raptor Lake-P) and **XPS 17 9720** (Alder Lake-H); see [XPS-UNIFIED.md](XPS-UNIFIED.md). Ready-to-use OpenCore EFIs:
+> [XPS-9320-RaptorLake-OpenCore](https://github.com/jkbuha/XPS-9320-RaptorLake-OpenCore) · [XPS-9720-AlderLake-OpenCore](https://github.com/jkbuha/XPS-9720-AlderLake-OpenCore). Upstream contribution: [b00t0x/WhateverXe#125](https://github.com/b00t0x/WhateverXe/issues/125).
+
 WhateverXe is a Lilu plugin, derived from WhateverGreen, that adapts Apple graphics drivers for selected Intel Xe-LP integrated GPUs.
 Use the latest releases of [WhateverXe](https://github.com/b00t0x/WhateverXe/releases) and [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) together. See [CHANGELOG](CHANGELOG.md) for release notes.
 
@@ -23,8 +26,7 @@ Sequoia and Tahoe accept compatible updates within their OS family. Future Apple
 - Tiger Lake-U: 48- and 80-EU configurations.
 - Alder Lake-N: 16- and 24-EU configurations.
 - Twin Lake: 32-EU configurations.
-- Alder Lake-H: 96-EU configurations, including single-channel operation.
-- Alder Lake-P: 96-EU configurations.
+- Alder Lake-H: 48- and 96-EU configurations, including single-channel operation.
 - Alder Lake-S: UHD Graphics 770.
 - Raptor Lake-U: 48-EU configurations.
 
@@ -36,7 +38,7 @@ See [tested features and known issues](#tested-features-and-known-issues) for OS
 - Other supported Alder Lake-N / Twin Lake configurations.
 - Other supported Alder Lake-H/P/U and Raptor Lake-H/P/U configurations.
 - Other supported Alder Lake-S/HX and Raptor Lake-S/HX configurations.
-- Internal eDP on Alder Lake-N / Twin Lake and Alder Lake-H/P/U / Raptor Lake-H/P/U outside the tested ThinkPad X13 Gen 3 configuration. Brightness control supports PCH PWM and standard VESA AUX. Panel-specific OLED and Intel HDR brightness controls remain unverified.
+- Internal eDP on Alder Lake-N / Twin Lake and Alder Lake-H/P/U / Raptor Lake-H/P/U is implemented; on hardware it has been tested only with the firmware's panel link kept (`-wex-edp-keep`, see [other settings](#other-settings)). Brightness supports PCH PWM and standard VESA AUX; panel-specific OLED/Intel HDR brightness remains unqualified.
 
 ### Further implementation required
 
@@ -59,6 +61,8 @@ Graphics installs under `/Library` and rebuilds AuxKC without patching System fi
 
 ## Configuration
 
+For firmware that requests EDID-based panel selection, the optional iGPU Data property `xelp-panel-edid` accepts a validated 128-byte digital EDID base block (only the base block; its extension-count byte is ignored). It selects a unique matching modern VBT panel profile; it does not override an explicit profile, set display timings, or bypass display-state checks. A single internal eDP-A display can retain an enabled firmware common timing generator; its source state must remain unchanged during bootstrap. The native port can adopt that protected boot lease before software mode selection.
+
 ### Required boot arguments
 
 Add to OpenCore's `boot-args`:
@@ -79,6 +83,15 @@ If it is fixed at **60MB**, also add `-igfxdvmt` and set these iGPU properties u
 
 These settings are unnecessary at 96MB and do not increase firmware-allocated memory.
 
+### Optional boot arguments
+
+- `-wex-tgl-hwenc`: allow Tiger Lake hardware video encode (VideoToolbox H.264). It is refused by default; see [known issues](#known-issues-and-limits).
+- `-wex-tgl-no-gtfreq`: do not raise the Tiger Lake GT frequency request when the native driver asks for 0 (no GuC). By default such requests become 1500 MHz, clamped by the hardware to its maximum.
+- `-wex-tgl-no-hangwake`: do not balance the GT forcewake that the native hang report releases for engine type 1 without acquiring it. Without the balance every recovered GPU hang leaves the GPU held awake: it never reaches RC6 again until reboot (sluggish desktop, high power).
+- `-wex-tgl-posh`: keep position-only shading (POSH) paired contexts for Tiger Lake Metal graphics. They are disabled by default because they stall the render engine.
+- `-wex-tgl-no-poshfix`: do not repair the POSH fields (CTX_CTRL bit 4, POSH_LRCA) of a Tiger Lake render context after the native reset reloads the golden image.
+- `-wex-tgl-no-orphanstamp`: do not retire Tiger Lake stamps left orphaned by a GPU reset. By default, a stamp that is still outstanding is completed, so its waiters stop timing out every few seconds, when the native timeout handler finds no context loaded or queued for it, or when the engine is running other work and the stamp has not advanced at all since it was outstanding at the start of the last reset.
+
 ### Other settings
 
 - On a Tiger Lake machine with no internal eDP panel connected, add `-wex-no-edp` to skip polling the absent panel during startup. Use this only when the internal panel is physically absent or disconnected. External DP/HDMI outputs remain available.
@@ -86,10 +99,16 @@ These settings are unnecessary at 96MB and do not increase firmware-allocated me
 - Add `SSDT-PNLF` for internal-display brightness control.
 - GPU selection is automatic; a `device-id` override is normally unnecessary.
 - Alder Lake-N / Twin Lake and Alder Lake-H/P/U / Raptor Lake-H/P/U select tiling automatically. Do not use `-yTileDisable`; `AAPL,GfxYTile` is unnecessary.
+- If an Alder Lake-H/P/U / Raptor Lake-H/P/U internal panel goes dark when macOS takes over the boot screen, add `-wex-edp-keep` and set OpenCore `UEFI > Output > Resolution` to `Max`. WEX then keeps the panel link the firmware trained instead of training it again; a scaled resolution keeps that link and changes only the pipe scaler. For display sleep also add `-wex-edp-blank`: the panel stays powered and its link keeps running, and only scanning out stops, so the screen shows black (an OLED emits no light). Without it, disable display sleep. With it, system sleep blanks the panel the same way.
+
+### Optional: hibernation resume
+
+Experimental and opt-in. Add `-wex-resume-park` when firmware lights the internal eDP panel during a hibernation (`hibernatemode 25`) resume and the panel stays blank afterwards. WEX turns off only that firmware output before the display resume; other display configurations are left unchanged. Some firmware also needs an OpenCore `UEFI > ReservedMemory` entry for the hibernation image to restore. The internal panel keeps the mode the firmware programmed.
+
 
 ## Tested features and known issues
 
-The common regression checks cover Metal, OpenGL, OpenCL, hardware H.264 encode/decode and HEVC decode. The table summarizes OS coverage and configuration-specific display features.
+The common regression checks cover Metal, OpenGL, OpenCL, hardware H.264 decode and HEVC decode; Tiger Lake hardware encode requires `-wex-tgl-hwenc`. The table summarizes OS coverage and configuration-specific display features.
 
 | Configuration | Verified coverage |
 | --- | --- |
@@ -99,7 +118,7 @@ The common regression checks cover Metal, OpenGL, OpenCL, hardware H.264 encode/
 | Alder Lake-N / Twin Lake laptops | MicroPC 2 and MiniBook X N100 on Big Sur/Tahoe: MIPI DSI, brightness, rotation, display off/on and HDMI/USB-C coexistence. MicroPC 2: HiDPI and up to three displays; MiniBook X N100: optional 60 Hz |
 | Raptor Lake-U laptop | MiniBook X U300 on Big Sur/Tahoe: internal MIPI DSI, brightness, rotation, HiDPI and up to two USB-C displays. Internal panel: 50 Hz; optional 60 Hz also tested on Big Sur |
 | Alder Lake-H | Big Sur–Tahoe: 96 EU, three displays using HDMI and a DP-to-HDMI adapter. Single-channel `4626` graphics acceleration checked on Big Sur |
-| Alder Lake-P laptop | ThinkPad X13 Gen 3 on Sequoia/Tahoe: internal eDP (1920×1200), brightness, display off/on and up to three displays using HDMI and USB-C. On Tahoe, we also tested starting up with the lid closed on HDMI or USB-C and opening the lid to use the internal display |
+| Alder Lake-H laptops | Tahoe: 48 EU, internal 1920x1200 OLED eDP with `-wex-edp-keep`, including scaled resolutions. Display sleep as a black screen with `-wex-edp-blank`; OLED brightness is unsupported |
 | Alder Lake-S | Big Sur–Tahoe: UHD 770, HDMI/DP/USB-C and up to three displays; Safari video, with Widevine checked on Big Sur/Tahoe |
 
 MIPI DSI support is **experimental**, limited to the tested GPD MicroPC 2 and CHUWI MiniBook X N100/U300 panels. Do not expect it to work on other devices.
@@ -108,14 +127,15 @@ System sleep/wake support is **experimental**. Tested configurations are MiniBoo
 
 ### Known issues and limits
 
-- A USB-C display may stay black after reconnection.
-- DisplayPort reconnection can cause black screens or freezes. On Alder Lake-S, DisplayPort output can be slow to start or resume.
+- DisplayPort reconnection can cause black screens or freezes. Tiger Lake USB-C reconnection is also unreliable; Alder Lake-S DP output/reconnection can be slow.
 - Some image-conversion operations can crash applications.
+- Tiger Lake hardware video encode is disabled by default: on some configurations it hangs the GPU in a way that cannot be recovered and freezes the desktop. Hardware encode requests fail (for example, an export reports that it cannot encode) instead of falling back to software, because macOS still selects the hardware encoder on SMBIOS models that list it. Use an application's software encoder (such as x264) where available. Hardware decode is unaffected. Add `-wex-tgl-hwenc` to re-enable it.
 - Some compute and simultaneous video workloads can still hang the GPU.
 - Low-latency hardware H.264 encoding can drop frames on Big Sur.
 - On the tested Alder Lake-H system, low-latency hardware H.264 session creation fails on Big Sur through Tahoe.
 - Safari video may occasionally drop frames. FairPlay-protected playback is unsupported.
 - Up to three displays are supported. Resolutions beyond the tested configurations remain unverified.
+- With `-wex-edp-keep`, display sleep without `-wex-edp-blank`, or a mode with a different refresh rate or color depth, trains the panel link again and can leave the internal panel dark. System sleep that powers the display hardware off is untested with `-wex-edp-blank`.
 - Some connector layouts and backlight methods, MST and Thunderbolt-managed outputs are unsupported.
 
 ### Roadmap
@@ -141,7 +161,7 @@ See [LICENSE.txt](LICENSE.txt). Lilu and MacKernelSDK are separate dependencies.
 
 Thanks to [JulioNectar/XPS13Plus](https://github.com/JulioNectar/Hackintosh-XPS13Plus-IrisXe-Tahoe) for sharing its Xe graphics work. Its compiler adapter and LLVM bridge informed the OS-native AIR conversion used in WhateverXe Graphics.
 
-Internal-panel work also draws on [WhateverXe-RaptorLakeP](https://github.com/samranahmad09/WhateverXe-RaptorLakeP), [X1Carbon-G11](https://github.com/dssoftx/Hackintosh-X1Carbon-G11-IrisXe-Tahoe), XPS13Plus and the [Linux i915 display sources](https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/i915/display) for hardware behavior and implementation comparisons.
+Internal-panel work also draws on [WhateverXe-RaptorLakeP](https://github.com/samranahmad09/WhateverXe-RaptorLakeP), [X1Carbon-G11](https://github.com/dssoftx/Hackintosh-X1Carbon-G11-IrisXe-Tahoe), XPS13Plus and the [Linux i915 display sources](https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/i915/display) for hardware behavior and implementation comparisons. Keeping the firmware's panel link follows [NootedGreen](https://github.com/sgiammori/NootedGreen)'s firmware-link mode and Linux i915 fastboot; `-wex-edp-blank` follows the display-sleep fix of [vikenzo196](https://github.com/vikenzo196/WhateverXe) (issue #53).
 
 eDP boot-handoff and startup corrections also reference the reports and patches from [ann0see](https://github.com/ann0see/WhateverXe/tree/522c0a1bd60b9beac66e00dfd7414823680639dd), [belugaa-01](https://github.com/belugaa-01/WhateverXe-Patched), [Thatisjigen](https://github.com/Thatisjigen/WhateverXe), and [zsz-of](https://github.com/zsz-of/WhateverXe).
 
