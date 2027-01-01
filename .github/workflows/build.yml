@@ -8,8 +8,10 @@ jobs:
       - name: deps
         run: |
           git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
-          curl -sL -o lilu.zip https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-RELEASE.zip
-          unzip -qo lilu.zip
+          git clone --depth 1 --branch 1.7.2 https://github.com/acidanthera/Lilu lilu-src
+          mkdir -p Lilu.kext/Contents/Resources
+          cp -R lilu-src/Lilu/Headers Lilu.kext/Contents/Resources/
+          cp -R lilu-src/Lilu/Library Lilu.kext/Contents/Resources/ 2>/dev/null || true
       - name: build
         run: python3 tools/build.py --release
       - uses: actions/upload-artifact@v4
