@@ -55,6 +55,138 @@ static void fresh(State &state, IO &io) {
 	io.writes = 0;
 }
 
+struct TailSourceIO {
+    bool mmioTail {};
+    uint32_t hwspTail {}, mmioPointer {};
+    unsigned acquireCalls {}, hwspReads {}, mmioReads {};
+    void acquire() { ++acquireCalls; }
+    uint32_t readHWSPLastWrite() { ++hwspReads; return hwspTail; }
+    uint32_t readMMIOPointer() { ++mmioReads; return mmioPointer; }
+};
+
+struct ModeIO {
+    uint32_t mode {}, writes {}, lastWrite {};
+    bool latchWrite {true};
+    void writeMode(uint32_t value) {
+        ++writes; lastWrite=value;
+        if (latchWrite) {
+            const uint32_t mask=value>>16;
+            mode=(mode&~mask)|(value&mask);
+        }
+    }
+    uint32_t readMode() { return mode; }
+};
+
+static void sleepCandidateTests() {
+    SleepCandidate c;
+    const uintptr_t a=0x1000,b=0x2000;
+    auto t=c.begin(a);assert(t&&c.begin(a)==0);c.publish(a,t);
+    assert(c.claim(b,true)==0&&c.claim(a,true)==t&&c.claim(a,true)==0);
+    assert(!c.begin(a)&&c.completeClaim(t)&&!c.claim(a,true));
+    t=c.begin(a);c.invalidate(a);assert(c.begin(a)==0);c.publish(a,t);assert(!c.claim(a,true));
+    t=c.begin(a);c.publish(a,t);c.invalidate(b);assert(c.claim(a,true)==t&&c.completeClaim(t));
+    t=c.begin(a);c.publish(a,t);c.invalidate(a);assert(!c.claim(a,true));
+    t=c.begin(a);c.publish(a,t);assert(!c.claim(a,false)&&!c.claim(a,true));
+    t=c.begin(a);c.publish(a,t);auto next=c.begin(a);assert(next>t);c.publish(a,t);assert(!c.claim(a,true));c.publish(a,next);assert(c.claim(a,true)==next&&c.completeClaim(next));
+    t=c.begin(a);c.publish(a,t);assert(c.claim(a,true)==t);c.invalidate(a);assert(!c.begin(a)&&!c.completeClaim(t));
+    next=c.begin(a);assert(next>t);c.publish(a,next);assert(c.claim(a,true)==next&&c.completeClaim(next));
+    Activity activity;auto version=activity.version();assert(activity.stable(version));
+    {ActivityScope read(&activity);assert(!activity.stable(version));}assert(activity.stable(version));
+    {ActivityScope outer(&activity,true);auto v=activity.version();{ActivityScope nested(&activity,true);assert(!activity.stable(v));}assert(!activity.stable(activity.version()));}
+    assert(!activity.stable(version)&&activity.stable(activity.version()));
+    assert(resetMatches(0x8b0b,11)&&resetMatches(0x0b0b,11));
+    assert(!resetMatches(0x8b08,11)&&!resetMatches(0x880b,11)&&!resetMatches(UINT32_MAX,11)&&!resetMatches(0x8b0b,8));
+    assert(!canSubmit(false,Error::ResetMismatch)&&!canSubmit(true,Error::ResetMismatch));
+}
+
+static void wakeTailSourceTests() {
+    TailSourceIO hwsp;
+    hwsp.hwspTail=9; hwsp.mmioPointer=0x0000000B;
+    assert(readTail(hwsp)==9);
+    assert(hwsp.hwspReads==1 && hwsp.mmioReads==0 && hwsp.acquireCalls==0);
+
+    TailSourceIO mmio;
+    mmio.mmioTail=true; mmio.hwspTail=4; mmio.mmioPointer=0x0000090B;
+    assert(readTail(mmio)==0xB);
+    assert(mmio.hwspReads==0 && mmio.mmioReads==1 && mmio.acquireCalls==1);
+}
+
+static void wakeTests() {
+    // A failed 12-entry mode guard must never be treated as a valid
+    // native void submit or GPU-reset resubmission.
+    assert(canSubmit(true,Error::None));
+    assert(!canSubmit(false,Error::None));
+    for(auto error : {Error::NotInitialized,Error::InvalidPointer,
+                      Error::Unavailable,Error::Rejected})
+        assert(!canSubmit(true,error));
+    const WakeBaseline before{0x00000909, 9, 9, 1, true};
+    const WakeBaseline noSnapshot{};
+
+    // Every initialization entry point must verify the mode, including retries
+    // reached from submit after a previous wake could not re-arm GFX_MODE.
+    const auto initializedMode=planMode(0x8,UINT32_MAX);
+    assert(initializedMode.action==WakeAction::Initialize && !initializedMode.restoreMode);
+    const auto retryRearm=planMode(0x0,0x8);
+    assert(retryRearm.action==WakeAction::RearmAndInitialize && retryRearm.restoreMode);
+    ModeIO retry; uint32_t retryMode=0;
+    assert(ensureCSB12Mode(retryRearm,retry,retryMode));
+    assert(retry.writes==1 && retryMode==8);
+    const auto retryUnknown=planMode(0x0,UINT32_MAX);
+    assert(retryUnknown.action==WakeAction::RearmAndInitialize && !retryUnknown.restoreMode);
+    ModeIO blockedRetry; retryMode=0;
+    assert(!ensureCSB12Mode(retryUnknown,blockedRetry,retryMode));
+    assert(blockedRetry.writes==0);
+    const auto invalidMode=planMode(UINT32_MAX,0x8);
+    assert(invalidMode.action==WakeAction::Initialize && !invalidMode.restoreMode);
+    ModeIO invalid; retryMode=UINT32_MAX;
+    assert(!ensureCSB12Mode(invalidMode,invalid,retryMode));
+    assert(invalid.writes==0);
+
+    auto plan=planWake(before, 0x00000909, 9, 0x8, 9, 1, 0x8);
+    assert(plan.action==WakeAction::Preserve && !plan.restoreMode);
+    assert(planWake(before, 0x00000809, 9, 0x8, 9, 1, 0x8).action==WakeAction::Initialize);
+    assert(planWake(before, 0x0000090A, 10, 0x8, 9, 1, 0x8).action==WakeAction::Initialize);
+    assert(planWake(before, 0x00000909, 8, 0x8, 9, 1, 0x8).action==WakeAction::Initialize);
+    assert(planWake(before, 0x00000909, 9, 0x8, 8, 1, 0x8).action==WakeAction::Initialize);
+    assert(planWake(before, 0x00000909, 9, 0x8, 9, 0, 0x8).action==WakeAction::Initialize);
+    assert(planWake(noSnapshot, 0, 0, 0x8, 0, 0, 0x8).action==WakeAction::Initialize);
+    assert(planWake(before, UINT32_MAX, 9, 0x8, 9, 1, 0x8).action==WakeAction::Initialize);
+    assert(planWake(before, 0x00000909, 9, UINT32_MAX, 9, 1, 0x8).action==WakeAction::Initialize);
+
+    // A missing sleep baseline must not suppress mode restoration when the
+    // last successful initialization confirmed GFX_MODE bit 3.
+    const auto rearm=planWake(noSnapshot, 0x00000909, 9, 0x0, 9, 1, 0x8);
+    assert(rearm.action==WakeAction::RearmAndInitialize && rearm.restoreMode);
+    ModeIO restored; restored.mode=0xA5A50002U; uint32_t modeAfter=0;
+    assert(ensureCSB12Mode(rearm,restored,modeAfter));
+    assert(restored.writes==1 && restored.lastWrite==0x00080008U &&
+           modeAfter==0xA5A5000AU);
+
+    // A failed readback is not treated as a successful re-arm.
+    ModeIO failed; failed.latchWrite=false; modeAfter=0;
+    assert(!ensureCSB12Mode(rearm,failed,modeAfter));
+    assert(failed.writes==1 && modeAfter==0);
+
+    // Never invent a prior 12-entry mode when initialization did not prove it.
+    const auto unknown=planWake(noSnapshot,0x00000909,9,0x0,9,1,UINT32_MAX);
+    assert(unknown.action==WakeAction::RearmAndInitialize && !unknown.restoreMode);
+    ModeIO unknownMode; modeAfter=0;
+    assert(!ensureCSB12Mode(unknown,unknownMode,modeAfter));
+    assert(unknownMode.writes==0);
+
+    const auto disabled=planWake(noSnapshot,0x00000909,9,0x0,9,1,0x0);
+    assert(!disabled.restoreMode);
+    ModeIO disabledMode; modeAfter=0;
+    assert(!ensureCSB12Mode(disabled,disabledMode,modeAfter));
+    assert(disabledMode.writes==0);
+
+    // If the register already reports the 12-entry mode, no masked write is needed.
+    const auto already=planWake(noSnapshot,0x00000909,9,0x8,9,1,UINT32_MAX);
+    ModeIO alreadyMode; alreadyMode.mode=8; modeAfter=8;
+    assert(ensureCSB12Mode(already,alreadyMode,modeAfter));
+    assert(alreadyMode.writes==0 && modeAfter==8);
+}
+
 static void eventTests() {
 	const unsigned idle = 0x7FF;
 	auto check = [](unsigned away, unsigned to, bool newQueue, unsigned detail,
@@ -100,12 +232,8 @@ static void eventTests() {
 	check(2, 2, true, 0, Kind::NewQueueComplete, 0, 1);
 	check(2, 2, false, 0, Kind::ElementComplete, 0, 1);
 	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
-	// Captured r82 event3 / 9720 r113 (ID6->ID6): no new queue, detail0. Distinct
-	// kind whose handler requires exec-list proof; never a plain ElementSwitch.
-	assert(classify(0x0001000000010000ULL).kind == Kind::ElementSameContext);
-	assert(handlerFor(classify(0x0003000000030000ULL)) == Handler::SameContextElementSwitch);
-	for (unsigned detail = 1; detail <= 15; ++detail)
-		check(6, 6, false, detail, Kind::Invalid);
+	// Captured r82 event3: keep an explicit invalid classification. No bypass.
+	assert(classify(0x0001000000010000ULL).kind == Kind::Invalid);
 	for (unsigned detail = 6; detail <= 15; ++detail) {
 		check(1, 2, false, detail, Kind::Invalid);
 		check(1, idle, true, detail, Kind::Invalid);
@@ -119,124 +247,6 @@ static void eventTests() {
 	assert(metadata.semaphoreWaitMode && metadata.waitDetail == 120);
 }
 
-static void s0WakeTests() {
-	struct ModeIO {
-		uint32_t mode {0}, hwspTail {5}, mmioPointer {0x7003U};
-		unsigned writes {}, acquires {};
-		bool mmioTail {false}, rejectWrite {false};
-		void acquire() { ++acquires; }
-		uint32_t readHWSPLastWrite() const { return hwspTail; }
-		uint32_t readMMIOPointer() const { return mmioPointer; }
-		uint32_t readMode() const { return mode; }
-		void writeMode(uint32_t value) {
-			++writes;
-			assert(value == 0x00080008U);
-			if (!rejectWrite) mode = (mode & ~8U) | (value & 8U);
-		}
-	};
-	// TGLCSB::readTail chooses HWSP vs MMIO pointer without extra forcewake.
-	{
-		ModeIO io;
-		assert(readTail(io) == 5 && io.acquires == 0);
-		io.mmioTail = true;
-		assert(readTail(io) == 3 && io.acquires == 1);
-	}
-	// Preserve when GFX_MODE bit 3 is intact and drained state matches snapshot.
-	for (uint32_t idx = 0; idx < Capacity; ++idx) {
-		for (uint32_t active = 0; active <= 1; ++active) {
-			const uint32_t ptr = 0x7000U | (idx << 8) | idx;
-			const WakeBaseline prior {ptr, idx, idx, active, true};
-			const auto plan = planWake(prior, ptr, idx, 8U, idx, active, 8U);
-			assert(plan.action == WakeAction::Preserve && !plan.restoreMode);
-			ModeIO io; io.mode = 8U; uint32_t after = io.mode;
-			assert(ensureCSB12Mode(plan, io, after) && after == 8U && io.writes == 0);
-		}
-	}
-	// Lost GFX_MODE bit 3 on a previously initialized engine re-arms 0x00080008.
-	{
-		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
-		const auto plan = planWake(prior, 0x7303U, 3U, 0U, 3U, 0U, 8U);
-		assert(plan.action == WakeAction::RearmAndInitialize && plan.restoreMode);
-		ModeIO io; io.mode = 0U; uint32_t after = io.mode;
-		assert(ensureCSB12Mode(plan, io, after) && after == 8U && io.writes == 1);
-	}
-	// Regression: render-domain gpuRestart or wake before an engine's first
-	// submission clears GFX_MODE to 0 while modeAtInit is still UINT32_MAX.
-	// planMode/planWake must re-arm bit 3 instead of latching Unavailable.
-	{
-		const auto initPlan = planMode(0U, UINT32_MAX);
-		assert(initPlan.action == WakeAction::RearmAndInitialize && initPlan.restoreMode);
-		ModeIO mio; mio.mode = 0U; uint32_t after = mio.mode;
-		assert(ensureCSB12Mode(initPlan, mio, after) && after == 8U && mio.writes == 1);
-		State state; IO io; fresh(state, io); Consumer accept {io};
-		assert(drain(state, io, accept) == Error::None);
-
-		const WakeBaseline none {};
-		const auto wakePlan = planWake(none, 0x7007U, 11U, 0U, 11U, 0U, UINT32_MAX);
-		assert(wakePlan.action == WakeAction::RearmAndInitialize && wakePlan.restoreMode);
-	}
-	// Hardware rejecting bit-3 write fails ensureCSB12Mode cleanly.
-	{
-		const auto plan = planMode(0U, UINT32_MAX);
-		ModeIO io; io.mode = 0U; io.rejectWrite = true; uint32_t after = io.mode;
-		assert(!ensureCSB12Mode(plan, io, after) && after == 0U && io.writes == 1);
-	}
-	// Explicit non-CSB12 modeAtInit=0 never forces bit 3.
-	{
-		const auto plan = planMode(0U, 0U);
-		assert(plan.action == WakeAction::RearmAndInitialize && !plan.restoreMode);
-		ModeIO io; io.mode = 0U; uint32_t after = io.mode;
-		assert(!ensureCSB12Mode(plan, io, after) && after == 0U && io.writes == 0);
-	}
-	// Unreadable MMIO (mode == UINT32_MAX) never writes modeReg.
-	{
-		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
-		const auto p1 = planMode(UINT32_MAX, 8U);
-		const auto p2 = planWake(prior, 0x7303U, 3U, UINT32_MAX, 3U, 0U, 8U);
-		assert(p1.action == WakeAction::Initialize && !p1.restoreMode);
-		assert(p2.action == WakeAction::Initialize && !p2.restoreMode);
-		ModeIO io; io.mode = UINT32_MAX; uint32_t after = io.mode;
-		assert(!ensureCSB12Mode(p2, io, after) && io.writes == 0);
-	}
-	// Any snapshot mismatch or hardware reset falls back to Initialize.
-	{
-		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
-		assert(planWake({}, 0x7303U, 3U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, UINT32_MAX, 3U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, 0x0F0F0B0BU, 11U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, 0x730CU, 12U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, 0x7303U, 4U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, 0x7303U, 3U, 8U, 4U, 0U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, 0x7303U, 3U, 8U, 3U, 1U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, 0x7303U, 12U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
-		assert(planWake(prior, 0x7303U, 3U, 8U, 12U, 0U, 8U).action == WakeAction::Initialize);
-	}
-	// Same-context element switch (#171 c4): xps-unified's default classify()
-	// already returns ElementSameContext (4a63da2, dispatched only when the exec
-	// list proves it). classifyS0() and legacyEntryS0() must leave it unchanged.
-	{
-		const uint64_t sameCtx = 0x0001000000010000ULL;
-		const auto event = classifyS0(sameCtx);
-		assert(event.kind == Kind::ElementSameContext && classify(sameCtx).kind == Kind::ElementSameContext);
-		assert(handlerFor(event) == Handler::SameContextElementSwitch);
-		assert(legacyEntryS0(event).flags == legacyEntry(event).flags);
-		assert(legacyEntryS0(event).identity == legacyEntry(event).identity);
-		// Non-zero detail, Sentinel, and idle->idle remain Invalid.
-		for (unsigned detail = 1; detail <= 15; ++detail)
-			assert(classifyS0(sameCtx | (static_cast<uint64_t>(detail) << 32)).kind == Kind::Invalid);
-		assert(classifyS0(Sentinel).kind == Kind::Invalid);
-		assert(classifyS0(0x03FF800003FF8000ULL).kind == Kind::Invalid);
-		// Normal LiteRestore (newQueue=1) and distinct ElementComplete are unchanged.
-		const auto lite = classifyS0(sameCtx | 1ULL);
-		assert(lite.kind == Kind::LiteRestore);
-		assert(legacyEntryS0(lite).flags == legacyEntry(lite).flags);
-		assert((legacyEntryS0(lite).flags & 0x8000U) != 0 && (legacyEntryS0(lite).flags & 4U) == 0);
-		const auto elem = classifyS0(0x0001000000018000ULL);
-		assert(elem.kind == Kind::ElementComplete);
-		assert(legacyEntryS0(elem).flags == legacyEntry(elem).flags);
-	}
-}
-
 int main(int argc, char **argv) {
 	// The external exact-donor audit uses this to compare ABI translation.
 	if (argc == 2) {
@@ -245,8 +255,10 @@ int main(int argc, char **argv) {
 		printf("%08x:%08x\n", entry.identity, entry.flags);
 		return 0;
 	}
+	sleepCandidateTests();
+	wakeTailSourceTests();
+	wakeTests();
 	eventTests();
-	s0WakeTests();
 	// Model masked-register semantics, including r89's observed 0x7007.
 	// Only documented read/write fields may change. This does not model GPU
 	// ring behavior; the predicted HWSP/MMIO alignment needs a live test.
@@ -260,37 +272,28 @@ int main(int argc, char **argv) {
 	}
 	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
 	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
-	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::SameContextElementSwitch);
+	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::Invalid);
 	for (unsigned detail = 1; detail <= 4; ++detail) {
 		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x10000))
 			== Handler::IncompleteElementSwitch);
 	}
 	// Feed the historical sequence through intake and classification together.
-	// Event3 (ID2 -> ID2, no new queue) is element 0 -> element 1 of one context.
-	// It is never skipped or turned into lite restore: without exec-list proof
-	// the caller rejects it and event4 stays undispatched; with proof (both ELSP
-	// elements hold ID2) it is an element switch and the sequence drains.
-	for (const bool proven : {false, true}) {
+	// Event3's unexplained same-submission transition must not be skipped or
+	// promoted into a made-up lite restore; event4 remains undispatched.
+	{
 		State state; IO io; fresh(state, io); io.tail = 4;
 		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
 			0x03FF800000010001ULL, 0x0001000000010000ULL, 0x0001000003FF8000ULL};
 		for (unsigned i = 0; i < 5; ++i) io.slots[i] = sequence[i];
 		unsigned accepted = 0, rejected = 0;
 		auto accept = [&](const Sample &sample) {
-			const auto kind = classify(sample.raw).kind;
-			if (kind == Kind::Invalid || (kind == Kind::ElementSameContext && !proven))
-				{ ++rejected; return false; }
+			if (classify(sample.raw).kind == Kind::Invalid) { ++rejected; return false; }
 			++accepted; return true;
 		};
-		if (!proven) {
-			assert(drain(state, io, accept) == Error::Rejected);
-			assert(accepted == 3 && rejected == 1 && state.head == 3);
-			assert(io.slots[4] == sequence[4]);
-			assert(drain(state, io, accept) == Error::Rejected && rejected == 1);
-		} else {
-			assert(drain(state, io, accept) == Error::None);
-			assert(accepted == 5 && rejected == 0 && state.head == 4);
-		}
+		assert(drain(state, io, accept) == Error::Rejected);
+		assert(accepted == 3 && rejected == 1 && state.head == 3);
+		assert(io.slots[4] == sequence[4]);
+		assert(drain(state, io, accept) == Error::Rejected && rejected == 1);
 	}
 	// Independent expected modular order for every valid head/tail combination.
 	for (unsigned head = 0; head < 12; ++head) {
