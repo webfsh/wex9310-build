@@ -8,7 +8,6 @@
 #include <string.h>
 #include "kern_xelp_platform.hpp"
 #include "kern_tgl_hdmi_wiring.hpp"
-#include "kern_panel_identity.hpp"
 namespace XELP { namespace VBT {
 inline uint16_t u16(const uint8_t *p) {return uint16_t(uint16_t(p[0]) | uint16_t(p[1])<<8);}
 inline uint32_t u32(const uint8_t *p) {return uint32_t(u16(p)) | uint32_t(u16(p+2))<<16;}
@@ -29,7 +28,6 @@ struct Ports {
     Status status {Status::Missing};
     uint32_t version {},bytes {},present {},unmapped {},ambiguous {};
     uint32_t checksum {};
-    PanelIdentity::Result panelIdentity {};
     struct Panel {
         bool valid {},lowSwing {},hobl {};
         uint32_t type {},ddi {PortCount};
